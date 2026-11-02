@@ -1,0 +1,605 @@
+import os
+import time
+import cv2
+import numpy as np
+from ultralytics import YOLO
+
+MODEL_PATH = r"D:\final year project\inmoov_tool_detector\models\best.pt"
+
+# Kinect v1 RGB/depth intrinsics
+FX, FY = 525.0, 525.0
+CX, CY = 319.5, 239.5
+
+# Valid Kinect depth range only.
+# This is NOT a background-distance threshold.
+MIN_DEPTH_MM = 500
+MAX_DEPTH_MM = 4500
+
+DEPTH_BIN_MM = 20
+MIN_CLUSTER_PIXELS = 8
+ROI_SCALE = 0.70
+
+PROJECT_DIR = r"C:\Users\hp\kinect-senses\kinect-senses"
+
+CLASS_NAMES = {
+    0: "drill",
+    1: "hammer",
+    2: "pliers",
+    3: "screwdriver",
+    4: "wrench",
+}
+
+
+def get_bbox_roi(x1, y1, x2, y2, width, height):
+    """Take the central part of the YOLO bounding box."""
+    w = x2 - x1
+    h = y2 - y1
+
+    rx1 = int(x1 + (1.0 - ROI_SCALE) * 0.5 * w)
+    ry1 = int(y1 + (1.0 - ROI_SCALE) * 0.5 * h)
+    rx2 = int(x2 - (1.0 - ROI_SCALE) * 0.5 * w)
+    ry2 = int(y2 - (1.0 - ROI_SCALE) * 0.5 * h)
+
+    rx1 = max(0, min(width - 1, rx1))
+    ry1 = max(0, min(height - 1, ry1))
+    rx2 = max(rx1 + 1, min(width, rx2))
+    ry2 = max(ry1 + 1, min(height, ry2))
+
+    return rx1, ry1, rx2, ry2
+
+
+def find_foreground_depth(depth_mm, x1, y1, x2, y2):
+    """
+    Estimate the tool depth without assuming a fixed background distance.
+
+    Depth values inside the central YOLO ROI are grouped into
+    contiguous depth ranges. The nearest sufficiently populated
+    range is treated as the foreground object.
+    """
+
+    h, w = depth_mm.shape[:2]
+
+    rx1, ry1, rx2, ry2 = get_bbox_roi(
+        x1, y1, x2, y2, w, h
+    )
+
+    roi = depth_mm[ry1:ry2, rx1:rx2].astype(np.int32)
+
+    valid_mask = (
+        (roi >= MIN_DEPTH_MM) &
+        (roi <= MAX_DEPTH_MM)
+    )
+
+    valid = roi[valid_mask]
+
+    if valid.size < MIN_CLUSTER_PIXELS:
+        return None
+
+    # Create depth histogram
+    dmin = int(valid.min())
+    dmax = int(valid.max())
+
+    start = (dmin // DEPTH_BIN_MM) * DEPTH_BIN_MM
+    end = ((dmax // DEPTH_BIN_MM) + 2) * DEPTH_BIN_MM
+
+    bins = np.arange(
+        start,
+        end + DEPTH_BIN_MM,
+        DEPTH_BIN_MM
+    )
+
+    if len(bins) < 3:
+        return None
+
+    hist, edges = np.histogram(
+        valid,
+        bins=bins
+    )
+
+    occupied = hist > 0
+
+    # Find contiguous depth clusters
+    clusters = []
+
+    i = 0
+
+    while i < len(occupied):
+
+        if not occupied[i]:
+            i += 1
+            continue
+
+        j = i
+
+        while (
+            j + 1 < len(occupied)
+            and occupied[j + 1]
+        ):
+            j += 1
+
+        count = int(
+            hist[i:j + 1].sum()
+        )
+
+        if count >= MIN_CLUSTER_PIXELS:
+
+            clusters.append({
+                "low": int(edges[i]),
+                "high": int(edges[j + 1]),
+                "count": count
+            })
+
+        i = j + 1
+
+    if not clusters:
+        return None
+
+    # Nearest strong cluster = foreground candidate
+    clusters.sort(
+        key=lambda c: c["low"]
+    )
+
+    selected = clusters[0]
+
+    selected_mask = (
+        valid_mask
+        &
+        (roi >= selected["low"])
+        &
+        (roi < selected["high"])
+    )
+
+    ys, xs = np.where(
+        selected_mask
+    )
+
+    if len(xs) < MIN_CLUSTER_PIXELS:
+        return None
+
+    selected_depths = roi[selected_mask]
+
+    return {
+        "depth_mm": float(
+            np.median(selected_depths)
+        ),
+
+        "roi": (
+            rx1,
+            ry1,
+            rx2,
+            ry2
+        ),
+
+        "cluster_low":
+            selected["low"],
+
+        "cluster_high":
+            selected["high"],
+
+        "cluster_count":
+            len(selected_depths),
+
+        "pixels_x":
+            xs + rx1,
+
+        "pixels_y":
+            ys + ry1,
+    }
+
+
+def depth_to_xyz(depth_mm, u, v):
+    """
+    Convert Kinect pixel + depth to metres.
+
+    X = right
+    Y = down
+    Z = forward
+    """
+
+    z = depth_mm / 1000.0
+
+    x = (
+        (u - CX) * z / FX
+    )
+
+    y = (
+        (v - CY) * z / FY
+    )
+
+    return x, y, z
+
+
+def main():
+
+    print("=" * 60)
+    print("InMoov Kinect + YOLO + REAL-TIME XYZ")
+    print("=" * 60)
+
+    if not os.path.exists(MODEL_PATH):
+        raise FileNotFoundError(
+            f"YOLO model not found:\n{MODEL_PATH}"
+        )
+
+    # IMPORTANT:
+    # Run this script from the kinect-senses directory.
+    if (
+        os.path.abspath(os.getcwd()).lower()
+        != PROJECT_DIR.lower()
+    ):
+
+        print("\nRun this script from:")
+        print(PROJECT_DIR)
+
+        print("\nUse:")
+        print(
+            f"cd {PROJECT_DIR}"
+        )
+
+        print(
+            f"python {os.path.basename(__file__)}"
+        )
+
+        return
+
+    # Existing Kinect API
+    from kinect import Kinect
+
+    print("[INFO] Loading YOLO model...")
+
+    model = YOLO(
+        MODEL_PATH
+    )
+
+    print("[INFO] Starting Kinect...")
+
+    kinect = Kinect()
+
+    print("[INFO] Kinect started.")
+    print(
+        "[INFO] Move a tool in front of Kinect."
+    )
+    print(
+        "[INFO] XYZ should change in real time."
+    )
+    print(
+        "[INFO] Press Q or ESC to exit.\n"
+    )
+
+    fps_start = time.perf_counter()
+    fps_counter = 0
+    display_fps = 0.0
+
+    try:
+
+        while True:
+
+            # ------------------------------------------------
+            # GET RGB
+            # ------------------------------------------------
+
+            frame = kinect.get_video()
+
+            if frame is None:
+                continue
+
+            # ------------------------------------------------
+            # GET REGISTERED DEPTH
+            # ------------------------------------------------
+
+            depth_mm = (
+                kinect.get_depth_mm(
+                    registered=True
+                )
+            )
+
+            if depth_mm is None:
+                continue
+
+            h, w = frame.shape[:2]
+
+            if depth_mm.shape[:2] != (h, w):
+
+                depth_mm = cv2.resize(
+                    depth_mm,
+                    (w, h),
+                    interpolation=cv2.INTER_NEAREST
+                )
+
+            # ------------------------------------------------
+            # YOLO
+            # ------------------------------------------------
+
+            results = model.predict(
+                source=frame,
+                conf=0.50,
+                verbose=False
+            )
+
+            annotated = frame.copy()
+
+            for result in results:
+
+                if result.boxes is None:
+                    continue
+
+                for box in result.boxes:
+
+                    confidence = float(
+                        box.conf[0]
+                    )
+
+                    class_id = int(
+                        box.cls[0]
+                    )
+
+                    name = CLASS_NAMES.get(
+                        class_id,
+                        str(class_id)
+                    )
+
+                    x1, y1, x2, y2 = map(
+                        int,
+                        box.xyxy[0].tolist()
+                    )
+
+                    x1 = max(
+                        0,
+                        min(w - 1, x1)
+                    )
+
+                    y1 = max(
+                        0,
+                        min(h - 1, y1)
+                    )
+
+                    x2 = max(
+                        0,
+                        min(w - 1, x2)
+                    )
+
+                    y2 = max(
+                        0,
+                        min(h - 1, y2)
+                    )
+
+                    # ------------------------------------------------
+                    # FIND OBJECT DEPTH
+                    # ------------------------------------------------
+
+                    depth_result = (
+                        find_foreground_depth(
+                            depth_mm,
+                            x1,
+                            y1,
+                            x2,
+                            y2
+                        )
+                    )
+
+                    # YOLO bounding box
+                    cv2.rectangle(
+                        annotated,
+                        (x1, y1),
+                        (x2, y2),
+                        (0, 255, 0),
+                        2
+                    )
+
+                    if depth_result is None:
+
+                        cv2.putText(
+                            annotated,
+                            f"{name} {confidence:.2f} | no depth",
+                            (
+                                x1,
+                                max(
+                                    25,
+                                    y1 - 10
+                                )
+                            ),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55,
+                            (0, 0, 255),
+                            2
+                        )
+
+                        continue
+
+                    depth_object_mm = (
+                        depth_result[
+                            "depth_mm"
+                        ]
+                    )
+
+                    # ------------------------------------------------
+                    # FIND REPRESENTATIVE OBJECT PIXEL
+                    # ------------------------------------------------
+
+                    u = int(
+                        np.median(
+                            depth_result[
+                                "pixels_x"
+                            ]
+                        )
+                    )
+
+                    v = int(
+                        np.median(
+                            depth_result[
+                                "pixels_y"
+                            ]
+                        )
+                    )
+
+                    # ------------------------------------------------
+                    # XYZ
+                    # ------------------------------------------------
+
+                    x, y, z = depth_to_xyz(
+                        depth_object_mm,
+                        u,
+                        v
+                    )
+
+                    # Selected depth point
+                    cv2.circle(
+                        annotated,
+                        (u, v),
+                        6,
+                        (255, 0, 0),
+                        -1
+                    )
+
+                    # Depth ROI
+                    rx1, ry1, rx2, ry2 = (
+                        depth_result["roi"]
+                    )
+
+                    cv2.rectangle(
+                        annotated,
+                        (rx1, ry1),
+                        (rx2, ry2),
+                        (255, 255, 0),
+                        1
+                    )
+
+                    # ------------------------------------------------
+                    # TERMINAL OUTPUT
+                    # ------------------------------------------------
+
+                    print(
+                        f"\r{name:11s} "
+                        f"conf={confidence:.2f} | "
+                        f"X={x:+.3f} m | "
+                        f"Y={y:+.3f} m | "
+                        f"Z={z:.3f} m | "
+                        f"depth={depth_object_mm:.0f} mm",
+                        end="",
+                        flush=True
+                    )
+
+                    # ------------------------------------------------
+                    # DISPLAY
+                    # ------------------------------------------------
+
+                    cv2.putText(
+                        annotated,
+                        f"{name} {confidence:.2f}",
+                        (
+                            x1,
+                            max(
+                                20,
+                                y1 - 30
+                            )
+                        ),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 255, 0),
+                        2
+                    )
+
+                    cv2.putText(
+                        annotated,
+                        (
+                            f"X:{x:+.3f} "
+                            f"Y:{y:+.3f} "
+                            f"Z:{z:.3f} m"
+                        ),
+                        (
+                            x1,
+                            min(
+                                h - 10,
+                                y2 + 22
+                            )
+                        ),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.50,
+                        (255, 255, 0),
+                        2
+                    )
+
+                    cv2.putText(
+                        annotated,
+                        (
+                            f"Depth:"
+                            f"{depth_object_mm:.0f} mm"
+                        ),
+                        (
+                            x1,
+                            min(
+                                h - 10,
+                                y2 + 42
+                            )
+                        ),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.50,
+                        (255, 255, 0),
+                        2
+                    )
+
+            # ------------------------------------------------
+            # FPS
+            # ------------------------------------------------
+
+            fps_counter += 1
+
+            elapsed = (
+                time.perf_counter()
+                - fps_start
+            )
+
+            if elapsed >= 1.0:
+
+                display_fps = (
+                    fps_counter / elapsed
+                )
+
+                fps_counter = 0
+
+                fps_start = (
+                    time.perf_counter()
+                )
+
+            cv2.putText(
+                annotated,
+                f"FPS: {display_fps:.1f}",
+                (10, 25),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                (0, 255, 0),
+                2
+            )
+
+            cv2.imshow(
+                "InMoov - Kinect + YOLO + XYZ",
+                annotated
+            )
+
+            key = cv2.waitKey(1) & 0xFF
+
+            if (
+                key == ord("q")
+                or key == 27
+            ):
+                break
+
+    finally:
+
+        print(
+            "\n[INFO] Stopping Kinect..."
+        )
+
+        try:
+            kinect.stop()
+        except Exception:
+            pass
+
+        cv2.destroyAllWindows()
+
+        print(
+            "[INFO] Finished."
+        )
+
+
+if __name__ == "__main__":
+    main()
